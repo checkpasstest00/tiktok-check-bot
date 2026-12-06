@@ -62,6 +62,10 @@ BOT_COMMANDS = [
     BotCommand("watch", "Thêm acc vào danh sách theo dõi LIVE/DIE"),
     BotCommand("unwatch", "Bỏ theo dõi acc"),
     BotCommand("watchlist", "Xem danh sách acc đang theo dõi"),
+    BotCommand("fblivedie", "Check nhiều ID Facebook TỒN TẠI hay KHÔNG (tối đa 20)"),
+    BotCommand("fbwatch", "Theo dõi ID Facebook, đổi trạng thái là báo"),
+    BotCommand("fbunwatch", "Bỏ theo dõi ID Facebook"),
+    BotCommand("fbwatchlist", "Xem danh sách ID Facebook đang theo dõi"),
     BotCommand("help", "Xem danh sách lệnh và cách dùng"),
 ]
 
@@ -76,7 +80,19 @@ HELP_TEXT = (
     "vd: /livedie user1 user2 user3\n\n"
     "/watch &lt;user1&gt; &lt;user2&gt;... — thêm acc vào danh sách theo dõi, đổi trạng thái LIVE/DIE là báo ngay\n"
     "/unwatch &lt;user1&gt;... — bỏ theo dõi\n"
-    "/watchlist — xem danh sách đang theo dõi\n"
+    "/watchlist — xem danh sách đang theo dõi\n\n"
+    "📘 <b>Facebook LIVE/DIE (theo ID số):</b>\n"
+    "/fblivedie &lt;id1&gt; &lt;id2&gt;... — check nhiều ID Facebook TỒN TẠI hay KHÔNG cùng lúc (tối đa 20)\n"
+    "vd: /fblivedie 100064389392372\n\n"
+    "/fbwatch &lt;id1&gt; &lt;id2&gt;... — theo dõi ID Facebook, đổi trạng thái là báo ngay\n"
+    "/fbunwatch &lt;id1&gt;... — bỏ theo dõi\n"
+    "/fbwatchlist — xem danh sách ID Facebook đang theo dõi\n\n"
+    "⚠️ Facebook chỉ check được bằng <b>ID số</b> (vd: 100064389392372 hoặc link "
+    "facebook.com/profile.php?id=100064389392372) — check bằng tên/username không làm được "
+    "vì Facebook chặn tra cứu khi không đăng nhập. Lấy ID số: mở profile trên Facebook, "
+    "xem link (dạng profile.php?id=... hoặc people/.../ID).\n"
+    "Check này chỉ xác nhận ID còn tồn tại trên hệ thống hay không — tài khoản đang bị "
+    "đình chỉ/khóa vẫn có thể hiện TỒN TẠI.\n\n"
     "/help — xem lại danh sách lệnh này\n\n"
     "💡 Không cần lệnh cũng được: cứ gửi thẳng <b>username</b> hoặc <b>link TikTok</b> "
     "là bot check luôn."
@@ -420,6 +436,100 @@ async def probe_live(username: str) -> tuple:
     return "unknown", False, ""
 
 
+# ---------- Facebook LIVE/DIE (theo ID số) ----------
+# Facebook chặn tra cứu profile khi không đăng nhập (mọi request trang profile
+# từ IP máy chủ đều bị đẩy về trang đăng nhập), nên KHÔNG check được bằng
+# tên/username. Chỉ còn 1 tín hiệu ổn định không cần token: Graph picture
+# endpoint với ID số — ID tồn tại -> 200 + data.url; ID không tồn tại ->
+# 400 'nonexisting field'. LƯU Ý: tài khoản bị đình chỉ/khóa vẫn trả 200
+# (Facebook không gỡ ảnh khi khóa), nên 'live' ở đây chỉ nghĩa là ID CÒN
+# TỒN TẠI trên hệ thống, không kết luận được đang hoạt động hay bị khóa.
+FB_PROFILE_RE = re.compile(
+    r"(?:facebook\.com|fb\.com)/profile\.php\?id=(\d{5,20})", re.I
+)
+FB_PEOPLE_RE = re.compile(
+    r"(?:facebook\.com|fb\.com)/people/[^/\s]+/(\d{5,20})/?", re.I
+)
+FB_NUMPATH_RE = re.compile(r"(?:facebook\.com|fb\.com)/(\d{5,20})(?:[/?#]|$)", re.I)
+
+
+def extract_fb_id(text: str) -> str | None:
+    """Lấy ID số Facebook từ token: ID trần, link profile.php?id=...,
+    link people/.../ID, hoặc link facebook.com/ID. Trả None nếu là tên/username."""
+    text = (text or "").strip()
+    for rx in (FB_PROFILE_RE, FB_PEOPLE_RE, FB_NUMPATH_RE):
+        m = rx.search(text)
+        if m:
+            return m.group(1)
+    if re.fullmatch(r"\d{5,20}", text):
+        return text
+    return None
+
+
+def parse_fb_ids(text: str, limit: int = 20) -> tuple:
+    """Tách nhiều ID Facebook từ text. Trả về (ids, invalid) — invalid là các
+    token không ra ID (vd: username) để báo lại cho người dùng."""
+    ids: list = []
+    invalid: list = []
+    seen = set()
+    for token in re.split(r"[\s,;]+", text or ""):
+        token = token.strip()
+        if not token:
+            continue
+        fb_id = extract_fb_id(token)
+        if fb_id and fb_id not in seen:
+            seen.add(fb_id)
+            ids.append(fb_id)
+        elif not fb_id:
+            invalid.append(token)
+        if len(ids) >= limit:
+            break
+    return ids, invalid
+
+
+def _fb_status_tag(status: str) -> str:
+    if status == "live":
+        return "✅ TỒN TẠI"
+    if status == "die":
+        return "❌ KHÔNG TỒN TẠI"
+    return "❓ CHƯA CHẮC"
+
+
+async def probe_fb(fb_id: str) -> tuple:
+    """Trả về (status, note) với status là 'live' | 'die' | 'unknown'.
+    - live: Graph picture endpoint trả 200 + data.url (ID còn tồn tại).
+    - die: 400 'nonexisting field' (ID không tồn tại trên hệ thống).
+    - unknown: lỗi tạm thời (rate limit, mạng, Facebook chặn) — chưa chắc chắn.
+    Thử lại 1 lần nếu lỗi tạm thời."""
+    url = f"https://graph.facebook.com/{fb_id}/picture?redirect=false&type=large"
+    headers = {"User-Agent": USER_AGENT}
+    for _ in range(2):
+        try:
+            async with httpx.AsyncClient(timeout=20, headers=headers) as client:
+                r = await client.get(url)
+            if r.status_code == 200:
+                try:
+                    data = r.json().get("data") or {}
+                except Exception:
+                    data = {}
+                if data.get("url"):
+                    return "live", ""
+                return "unknown", "trả về lạ"
+            if r.status_code == 400:
+                try:
+                    msg = ((r.json().get("error") or {}).get("message") or "").lower()
+                except Exception:
+                    msg = ""
+                if "nonexisting" in msg:
+                    return "die", ""
+                return "unknown", "Facebook chặn tạm thời"
+            return "unknown", f"http {r.status_code}"
+        except Exception as e:
+            log.warning("fb probe failed for %s: %s", fb_id, e)
+            await asyncio.sleep(1)
+    return "unknown", ""
+
+
 # ---------- watchlist: theo dõi LIVE/DIE, báo khi đổi trạng thái ----------
 _watch_lock = threading.Lock()
 
@@ -444,14 +554,16 @@ def _watch_now() -> str:
     return datetime.now(tz=VN_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _watch_upsert(username: str, status: str, nickname: str, chat_id: int):
+def _watch_upsert(username: str, status: str, nickname: str, chat_id: int,
+                  platform: str = "tiktok", key: str | None = None):
     with _watch_lock:
         data = _watch_load()
-        key = username.lower()
+        key = key or username.lower()
         entry = data.get(key, {})
         entry.update(
             {
                 "username": username,
+                "platform": platform or entry.get("platform", "tiktok"),
                 "status": status,
                 "nickname": nickname or entry.get("nickname", ""),
                 "last_checked": _watch_now(),
@@ -474,6 +586,25 @@ async def _notify_status_change(bot, entry: dict, old: str, new: str, nickname: 
     username = entry["username"]
     chat_id = entry.get("chat_id")
     if not chat_id:
+        return
+    if entry.get("platform") == "fb":
+        try:
+            if new == "live":
+                await bot.send_message(
+                    chat_id,
+                    f"🟢 <b>FB ID {html.escape(username)}</b> vừa <b>TỒN TẠI</b> trở lại "
+                    f"(trước đó: {_fb_status_tag(old)}).",
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                await bot.send_message(
+                    chat_id,
+                    f"🔴 <b>FB ID {html.escape(username)}</b> vừa <b>KHÔNG TỒN TẠI</b> nữa "
+                    f"(trước đó: {_fb_status_tag(old)}) — ID đã bị xóa / không còn trên hệ thống.",
+                    parse_mode=ParseMode.HTML,
+                )
+        except Exception as e:
+            log.warning("watch notify failed for %s: %s", username, e)
         return
     nick = f" ({html.escape(nickname)})" if nickname else ""
     try:
@@ -511,7 +642,11 @@ async def _watch_check_once(app):
     for i, (key, entry) in enumerate(list(data.items())):
         username = entry.get("username") or key
         old = entry.get("status", "unknown")
-        status, is_private, nickname = await probe_live(username)
+        if entry.get("platform") == "fb":
+            status, _note = await probe_fb(username)
+            is_private, nickname = False, entry.get("nickname", "")
+        else:
+            status, is_private, nickname = await probe_live(username)
         entry["last_checked"] = _watch_now()
         if nickname:
             entry["nickname"] = nickname
@@ -661,10 +796,17 @@ async def cmd_watchlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines = [f"📋 <b>DANH SÁCH THEO DÕI</b> ({len(data)} acc)"]
     for entry in sorted(data.values(), key=lambda e: e.get("username", "").lower()):
         nick = f" ({html.escape(entry['nickname'])})" if entry.get("nickname") else ""
-        lines.append(
-            f"{_status_tag(entry.get('status', 'unknown'))} — @{html.escape(entry.get('username', '?'))}{nick}"
-            f" · check cuối: {html.escape(str(entry.get('last_checked', '?')))}"
-        )
+        if entry.get("platform") == "fb":
+            lines.append(
+                f"{_fb_status_tag(entry.get('status', 'unknown'))} — 📘 FB ID "
+                f"{html.escape(entry.get('username', '?'))}"
+                f" · check cuối: {html.escape(str(entry.get('last_checked', '?')))}"
+            )
+        else:
+            lines.append(
+                f"{_status_tag(entry.get('status', 'unknown'))} — @{html.escape(entry.get('username', '?'))}{nick}"
+                f" · check cuối: {html.escape(str(entry.get('last_checked', '?')))}"
+            )
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
@@ -713,6 +855,143 @@ async def cmd_livedie(update: Update, context: ContextTypes.DEFAULT_TYPE):
         + "\n".join(lines)
     )
     await status_msg.edit_text(text, parse_mode=ParseMode.HTML)
+
+
+FB_NOTE = (
+    "\n\n<i>⚠️ Check này chỉ xác nhận ID còn tồn tại trên hệ thống Facebook hay không — "
+    "tài khoản đang bị đình chỉ/khóa vẫn có thể hiện TỒN TẠI. Check bằng tên/username "
+    "không làm được (Facebook chặn tra cứu khi không đăng nhập), cần nhập ID số.</i>"
+)
+
+
+async def cmd_fblivedie(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    now = datetime.now().timestamp()
+    if now - _last_check.get(("fblivedie", uid), 0) < 15:
+        await update.message.reply_text("⏳ Chậm thôi sếp ơi, chờ vài giây rồi check tiếp nhé.")
+        return
+    fb_ids, invalid = parse_fb_ids(" ".join(context.args))
+    if not fb_ids:
+        hint = ""
+        if invalid:
+            hint = (
+                f"\n\n⚠️ Không lấy được ID số từ: {html.escape(', '.join(invalid[:5]))} — "
+                "bot chỉ check được bằng ID số, chưa check được bằng tên/username. "
+                "Lấy ID số: mở profile trên Facebook, xem link "
+                "(dạng facebook.com/profile.php?id=... hoặc facebook.com/people/.../ID)."
+            )
+        await update.message.reply_text(
+            "Dùng: /fblivedie &lt;id1&gt; &lt;id2&gt;... (vd: /fblivedie 100064389392372)\n"
+            "Tối đa 20 ID một lần nhé sếp." + hint,
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    _last_check[("fblivedie", uid)] = now
+    status_msg = await update.message.reply_text(
+        f"⏳ Đang check {len(fb_ids)} ID Facebook, sếp chờ xíu..."
+    )
+    lines = []
+    n_live = n_die = n_unknown = 0
+    for i, fb_id in enumerate(fb_ids, 1):
+        status, _note = await probe_fb(fb_id)
+        if status == "live":
+            n_live += 1
+            tag = "✅ TỒN TẠI"
+        elif status == "die":
+            n_die += 1
+            tag = "❌ KHÔNG TỒN TẠI (DIE)"
+        else:
+            n_unknown += 1
+            tag = "❓ CHƯA CHẮC (lỗi tạm thời, thử lại sau)"
+        lines.append(f"{tag} — 📘 FB ID {html.escape(fb_id)}")
+        if i < len(fb_ids):
+            await asyncio.sleep(0.6)
+            if i % 5 == 0:
+                try:
+                    await status_msg.edit_text(f"⏳ Đang check {i}/{len(fb_ids)} ID...")
+                except Exception:
+                    pass
+    text = (
+        f"⚡ <b>KẾT QUẢ LIVE/DIE FACEBOOK</b> ({len(fb_ids)} ID)\n"
+        f"✅ TỒN TẠI: <b>{n_live}</b> · ❌ KHÔNG TỒN TẠI: <b>{n_die}</b> · ❓ CHƯA CHẮC: <b>{n_unknown}</b>\n\n"
+        + "\n".join(lines)
+    )
+    if invalid:
+        text += (
+            "\n\n⚠️ Bỏ qua (không phải ID số): "
+            + html.escape(", ".join(invalid[:5]))
+        )
+    await status_msg.edit_text(text + FB_NOTE, parse_mode=ParseMode.HTML)
+
+
+async def cmd_fbwatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    fb_ids, invalid = parse_fb_ids(" ".join(context.args))
+    if not fb_ids:
+        await update.message.reply_text(
+            "Dùng: /fbwatch &lt;id1&gt; &lt;id2&gt;... — bot sẽ theo dõi và báo ngay khi ID đổi TỒN TẠI/KHÔNG TỒN TẠI.\n"
+            "Chỉ nhận ID số (vd: /fbwatch 100064389392372).",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    chat_id = update.effective_chat.id
+    lines = []
+    for i, fb_id in enumerate(fb_ids):
+        status, _note = await probe_fb(fb_id)
+        _watch_upsert(fb_id, status, "", chat_id, platform="fb", key=f"fb:{fb_id}")
+        lines.append(
+            f"👁️ Đang theo dõi 📘 FB ID {html.escape(fb_id)} — hiện tại: {_fb_status_tag(status)}"
+        )
+        if i < len(fb_ids) - 1:
+            await asyncio.sleep(0.6)
+    if invalid:
+        lines.append("\n⚠️ Bỏ qua (không phải ID số): " + html.escape(", ".join(invalid[:5])))
+    await update.message.reply_text(
+        "\n".join(lines)
+        + f"\n\nBot check lại mỗi {WATCH_INTERVAL_SEC // 60} phút, đổi trạng thái là báo ngay. "
+        "Bỏ theo dõi: /fbunwatch &lt;id&gt; · Xem danh sách: /fbwatchlist",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def cmd_fbunwatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    fb_ids, _invalid = parse_fb_ids(" ".join(context.args))
+    if not fb_ids:
+        await update.message.reply_text("Dùng: /fbunwatch &lt;id1&gt; &lt;id2&gt;...")
+        return
+    removed, missing = [], []
+    with _watch_lock:
+        data = _watch_load()
+        for fb_id in fb_ids:
+            if data.pop(f"fb:{fb_id}", None) is not None:
+                removed.append(fb_id)
+            else:
+                missing.append(fb_id)
+        _watch_save(data)
+    lines = []
+    if removed:
+        lines.append("🗑️ Đã bỏ theo dõi FB ID: " + ", ".join(html.escape(x) for x in removed))
+    if missing:
+        lines.append("ℹ️ Không có trong danh sách: " + ", ".join(html.escape(x) for x in missing))
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def cmd_fbwatchlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    with _watch_lock:
+        data = _watch_load()
+    fb_entries = [e for e in data.values() if e.get("platform") == "fb"]
+    if not fb_entries:
+        await update.message.reply_text(
+            "📋 Chưa theo dõi ID Facebook nào. Thêm bằng: /fbwatch &lt;id&gt;"
+        )
+        return
+    lines = [f"📋 <b>DANH SÁCH THEO DÕI FACEBOOK</b> ({len(fb_entries)} ID)"]
+    for entry in sorted(fb_entries, key=lambda e: e.get("username", "")):
+        lines.append(
+            f"{_fb_status_tag(entry.get('status', 'unknown'))} — 📘 FB ID "
+            f"{html.escape(entry.get('username', '?'))}"
+            f" · check cuối: {html.escape(str(entry.get('last_checked', '?')))}"
+        )
+    await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -788,10 +1067,14 @@ def main():
     app.add_handler(CommandHandler("watch", cmd_watch))
     app.add_handler(CommandHandler("unwatch", cmd_unwatch))
     app.add_handler(CommandHandler("watchlist", cmd_watchlist))
+    app.add_handler(CommandHandler("fblivedie", cmd_fblivedie))
+    app.add_handler(CommandHandler("fbwatch", cmd_fbwatch))
+    app.add_handler(CommandHandler("fbunwatch", cmd_fbunwatch))
+    app.add_handler(CommandHandler("fbwatchlist", cmd_fbwatchlist))
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
     _start_health_server()
-    log.info("bot version: v2.4-commands (menu lenh + /help + watchlist LIVE/DIE)")
+    log.info("bot version: v2.5-fb-livedie (menu lenh + /help + watchlist LIVE/DIE + Facebook livedie)")
     log.info("Bot đang chạy, chờ tin nhắn...")
     app.run_polling()
 
