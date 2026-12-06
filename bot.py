@@ -62,7 +62,7 @@ BOT_COMMANDS = [
     BotCommand("watch", "Thêm acc vào danh sách theo dõi LIVE/DIE"),
     BotCommand("unwatch", "Bỏ theo dõi acc"),
     BotCommand("watchlist", "Xem danh sách acc đang theo dõi"),
-    BotCommand("fblivedie", "Check nhiều ID Facebook TỒN TẠI hay KHÔNG (tối đa 20)"),
+    BotCommand("fblivedie", "Check nhiều ID Facebook LIVE hay DIE (tối đa 20)"),
     BotCommand("fbwatch", "Theo dõi ID Facebook, đổi trạng thái là báo"),
     BotCommand("fbunwatch", "Bỏ theo dõi ID Facebook"),
     BotCommand("fbwatchlist", "Xem danh sách ID Facebook đang theo dõi"),
@@ -82,7 +82,7 @@ HELP_TEXT = (
     "/unwatch &lt;user1&gt;... — bỏ theo dõi\n"
     "/watchlist — xem danh sách đang theo dõi\n\n"
     "📘 <b>Facebook LIVE/DIE (theo ID số):</b>\n"
-    "/fblivedie &lt;id1&gt; &lt;id2&gt;... — check nhiều ID Facebook TỒN TẠI hay KHÔNG cùng lúc (tối đa 20)\n"
+    "/fblivedie &lt;id1&gt; &lt;id2&gt;... — check nhiều ID Facebook LIVE hay DIE cùng lúc (tối đa 20)\n"
     "vd: /fblivedie 100064389392372\n\n"
     "/fbwatch &lt;id1&gt; &lt;id2&gt;... — theo dõi ID Facebook, đổi trạng thái là báo ngay\n"
     "/fbunwatch &lt;id1&gt;... — bỏ theo dõi\n"
@@ -91,8 +91,8 @@ HELP_TEXT = (
     "facebook.com/profile.php?id=100064389392372) — check bằng tên/username không làm được "
     "vì Facebook chặn tra cứu khi không đăng nhập. Lấy ID số: mở profile trên Facebook, "
     "xem link (dạng profile.php?id=... hoặc people/.../ID).\n"
-    "Check này chỉ xác nhận ID còn tồn tại trên hệ thống hay không — tài khoản đang bị "
-    "đình chỉ/khóa vẫn có thể hiện TỒN TẠI.\n\n"
+    "LIVE = tài khoản còn ảnh đại diện (đang hoạt động hoặc đang bị đình chỉ); "
+    "DIE = ID không tồn tại, hoặc không còn ảnh (đã xóa/khóa hẳn).\n\n"
     "/help — xem lại danh sách lệnh này\n\n"
     "💡 Không cần lệnh cũng được: cứ gửi thẳng <b>username</b> hoặc <b>link TikTok</b> "
     "là bot check luôn."
@@ -440,10 +440,17 @@ async def probe_live(username: str) -> tuple:
 # Facebook chặn tra cứu profile khi không đăng nhập (mọi request trang profile
 # từ IP máy chủ đều bị đẩy về trang đăng nhập), nên KHÔNG check được bằng
 # tên/username. Chỉ còn 1 tín hiệu ổn định không cần token: Graph picture
-# endpoint với ID số — ID tồn tại -> 200 + data.url; ID không tồn tại ->
-# 400 'nonexisting field'. LƯU Ý: tài khoản bị đình chỉ/khóa vẫn trả 200
-# (Facebook không gỡ ảnh khi khóa), nên 'live' ở đây chỉ nghĩa là ID CÒN
-# TỒN TẠI trên hệ thống, không kết luận được đang hoạt động hay bị khóa.
+# endpoint với ID số. Quy tắc nhị phân (sếp chốt 06/12: chỉ cần biết LIVE
+# hay DIE, không cần trạng thái lưng chừng) — tín hiệu là URL ảnh:
+# - LIVE: 200 + url trên scontent (tài khoản còn trong hệ thống). Lưu ý:
+#   nick đang bị đình chỉ vẫn trả ảnh nên vẫn hiện LIVE — không phân biệt
+#   được khóa hay đang hoạt động (vd ID Thu Thủy 100064389392372).
+# - DIE: 400 (ID không tồn tại — 2 dạng lỗi: 'nonexisting field' hoặc
+#   'does not exist') HOẶC 200 nhưng url là ảnh mặc định static.xx.fbcdn.net
+#   (HsTZSDw4avx.gif — không còn ảnh: đã xóa/khóa hẳn, hoặc chưa từng đặt
+#   ảnh; vd ID 100004461845956 sếp báo đang die). is_silhouette KHÔNG dùng
+#   được: endpoint không token luôn trả true + 1 ảnh chung cho mọi profile
+#   người dùng còn tồn tại (kể cả Zuckerberg ID 4).
 FB_PROFILE_RE = re.compile(
     r"(?:facebook\.com|fb\.com)/profile\.php\?id=(\d{5,20})", re.I
 )
@@ -489,17 +496,26 @@ def parse_fb_ids(text: str, limit: int = 20) -> tuple:
 
 def _fb_status_tag(status: str) -> str:
     if status == "live":
-        return "✅ TỒN TẠI"
+        return "✅ LIVE"
     if status == "die":
-        return "❌ KHÔNG TỒN TẠI"
+        return "❌ DIE"
     return "❓ CHƯA CHẮC"
 
 
 async def probe_fb(fb_id: str) -> tuple:
     """Trả về (status, note) với status là 'live' | 'die' | 'unknown'.
-    - live: Graph picture endpoint trả 200 + data.url (ID còn tồn tại).
-    - die: 400 'nonexisting field' (ID không tồn tại trên hệ thống).
-    - unknown: lỗi tạm thời (rate limit, mạng, Facebook chặn) — chưa chắc chắn.
+    Tín hiệu duy nhất ổn định khi không có token là URL ảnh đại diện:
+    - live: 200 + data.url là ảnh trên scontent (tài khoản còn trong hệ
+      thống — đang hoạt động HOẶC đang bị đình chỉ, không phân biệt được
+      vì Facebook không gỡ ảnh khi khóa; vd ID Thu Thủy vẫn trả ảnh).
+      is_silhouette KHÔNG dùng được: với profile người dùng, endpoint
+      không token luôn trả is_silhouette=true + 1 ảnh chung
+      (84628273_..._n.jpg) cho mọi ID còn tồn tại — kể cả Zuckerberg ID 4.
+    - die: 400 ('nonexisting field' hoặc 'does not exist' — ID không tồn
+      tại) HOẶC 200 nhưng url là ảnh mặc định static.xx.fbcdn.net
+      (HsTZSDw4avx.gif — không còn ảnh: đã xóa/khóa hẳn, hoặc chưa từng
+      đặt ảnh; vd ID 100004461845956 sếp báo đang die).
+    - unknown: lỗi tạm thời (rate limit, mạng, Facebook chặn).
     Thử lại 1 lần nếu lỗi tạm thời."""
     url = f"https://graph.facebook.com/{fb_id}/picture?redirect=false&type=large"
     headers = {"User-Agent": USER_AGENT}
@@ -512,7 +528,10 @@ async def probe_fb(fb_id: str) -> tuple:
                     data = r.json().get("data") or {}
                 except Exception:
                     data = {}
-                if data.get("url"):
+                pic_url = data.get("url") or ""
+                if "static.xx.fbcdn.net" in pic_url:
+                    return "die", "không có ảnh đại diện"
+                if pic_url:
                     return "live", ""
                 return "unknown", "trả về lạ"
             if r.status_code == 400:
@@ -520,7 +539,7 @@ async def probe_fb(fb_id: str) -> tuple:
                     msg = ((r.json().get("error") or {}).get("message") or "").lower()
                 except Exception:
                     msg = ""
-                if "nonexisting" in msg:
+                if "nonexisting" in msg or "does not exist" in msg:
                     return "die", ""
                 return "unknown", "Facebook chặn tạm thời"
             return "unknown", f"http {r.status_code}"
@@ -592,15 +611,15 @@ async def _notify_status_change(bot, entry: dict, old: str, new: str, nickname: 
             if new == "live":
                 await bot.send_message(
                     chat_id,
-                    f"🟢 <b>FB ID {html.escape(username)}</b> vừa <b>TỒN TẠI</b> trở lại "
+                    f"🟢 <b>FB ID {html.escape(username)}</b> vừa <b>LIVE</b> trở lại "
                     f"(trước đó: {_fb_status_tag(old)}).",
                     parse_mode=ParseMode.HTML,
                 )
             else:
                 await bot.send_message(
                     chat_id,
-                    f"🔴 <b>FB ID {html.escape(username)}</b> vừa <b>KHÔNG TỒN TẠI</b> nữa "
-                    f"(trước đó: {_fb_status_tag(old)}) — ID đã bị xóa / không còn trên hệ thống.",
+                    f"🔴 <b>FB ID {html.escape(username)}</b> vừa <b>DIE</b> "
+                    f"(trước đó: {_fb_status_tag(old)}) — ID không còn, hoặc không còn ảnh đại diện thật.",
                     parse_mode=ParseMode.HTML,
                 )
         except Exception as e:
@@ -858,9 +877,11 @@ async def cmd_livedie(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 FB_NOTE = (
-    "\n\n<i>⚠️ Check này chỉ xác nhận ID còn tồn tại trên hệ thống Facebook hay không — "
-    "tài khoản đang bị đình chỉ/khóa vẫn có thể hiện TỒN TẠI. Check bằng tên/username "
-    "không làm được (Facebook chặn tra cứu khi không đăng nhập), cần nhập ID số.</i>"
+    "\n\n<i>⚠️ LIVE = tài khoản còn ảnh đại diện (đang hoạt động hoặc đang bị đình "
+    "chỉ — không phân biệt được). DIE = ID không tồn tại, hoặc không còn ảnh "
+    "(đã xóa/khóa hẳn). Nick đang sống nhưng chưa từng đặt ảnh cũng sẽ hiện DIE. "
+    "Check bằng tên/username không làm được (Facebook chặn tra cứu khi không đăng nhập), "
+    "cần nhập ID số.</i>"
 )
 
 
@@ -896,10 +917,10 @@ async def cmd_fblivedie(update: Update, context: ContextTypes.DEFAULT_TYPE):
         status, _note = await probe_fb(fb_id)
         if status == "live":
             n_live += 1
-            tag = "✅ TỒN TẠI"
+            tag = "✅ LIVE"
         elif status == "die":
             n_die += 1
-            tag = "❌ KHÔNG TỒN TẠI (DIE)"
+            tag = "❌ DIE"
         else:
             n_unknown += 1
             tag = "❓ CHƯA CHẮC (lỗi tạm thời, thử lại sau)"
@@ -913,7 +934,7 @@ async def cmd_fblivedie(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pass
     text = (
         f"⚡ <b>KẾT QUẢ LIVE/DIE FACEBOOK</b> ({len(fb_ids)} ID)\n"
-        f"✅ TỒN TẠI: <b>{n_live}</b> · ❌ KHÔNG TỒN TẠI: <b>{n_die}</b> · ❓ CHƯA CHẮC: <b>{n_unknown}</b>\n\n"
+        f"✅ LIVE: <b>{n_live}</b> · ❌ DIE: <b>{n_die}</b> · ❓ CHƯA CHẮC: <b>{n_unknown}</b>\n\n"
         + "\n".join(lines)
     )
     if invalid:
@@ -928,7 +949,7 @@ async def cmd_fbwatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     fb_ids, invalid = parse_fb_ids(" ".join(context.args))
     if not fb_ids:
         await update.message.reply_text(
-            "Dùng: /fbwatch &lt;id1&gt; &lt;id2&gt;... — bot sẽ theo dõi và báo ngay khi ID đổi TỒN TẠI/KHÔNG TỒN TẠI.\n"
+            "Dùng: /fbwatch &lt;id1&gt; &lt;id2&gt;... — bot sẽ theo dõi và báo ngay khi ID đổi LIVE/DIE.\n"
             "Chỉ nhận ID số (vd: /fbwatch 100064389392372).",
             parse_mode=ParseMode.HTML,
         )
@@ -1074,7 +1095,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
     _start_health_server()
-    log.info("bot version: v2.5-fb-livedie (menu lenh + /help + watchlist LIVE/DIE + Facebook livedie)")
+    log.info("bot version: v2.5.1-fb-livedie-binary (menu lenh + /help + watchlist LIVE/DIE + Facebook livedie nhi phan theo URL anh)")
     log.info("Bot đang chạy, chờ tin nhắn...")
     app.run_polling()
 
